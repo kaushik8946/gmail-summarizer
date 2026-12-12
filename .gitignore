@@ -1,0 +1,8 @@
+.env
+secrets.yaml
+.venv/
+__pycache__/
+*.pyc
+logs/*
+!logs/.gitkeep
+state/

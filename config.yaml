@@ -1,0 +1,15 @@
+# Structured settings. Scalar tuning (lookback, limits, LLM options) lives in .env.
+# Values in .env take precedence over anything set here.
+ignore_senders:
+  - "no-reply@accounts.google.com"
+  - "noreply@github.com"
+categories:
+  - name: Financial
+    description: Bank/card statements, bills, invoices, payments, investments, tax, salary, EMIs.
+  - name: Educational
+    description: Courses, college/school notices, exams, assignments, certificates, learning newsletters.
+  - name: Personal / Action Required
+    description: Personal messages and anything needing a reply, decision, or deadline from me.
+  - name: Promotions / Updates
+    description: Marketing, newsletters, social notifications, product/service updates.
+    compact: true          # shown as short one-line entries

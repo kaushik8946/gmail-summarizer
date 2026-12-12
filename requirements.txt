@@ -1,0 +1,8 @@
+anthropic>=1.0
+beautifulsoup4
+pyyaml
+python-dotenv
+pypdf
+cryptography
+pyzipper
+msoffcrypto-tool
