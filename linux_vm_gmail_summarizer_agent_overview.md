@@ -1,12 +1,12 @@
-# Automated Gmail Summarizer Agent — Project Overview (Python v1)
+# Automated Gmail Summarizer Agent — Project Overview (Python v1, cron-ready)
 
 ## 1. Objective
 
-Build a lightweight, Python-based command-line agent running on a Linux VM that fetches recent emails on demand, classifies them into meaningful categories (such as **Financial**, **Educational**, **Personal/Action Required**, and **Promotions/Updates**), generates a concise digest using your **Claude** or **OpenAI** API gateway, and emails the final summary back to your own Gmail inbox.
+Build a lightweight, Python-based command-line agent running on a Linux VM that fetches recent emails on demand or on a cron schedule, classifies them into meaningful categories (such as **Financial**, **Educational**, **Personal/Action Required**, and **Promotions/Updates**), generates a concise digest using your **Claude** or **OpenAI** API gateway, and emails the final summary back to your own Gmail inbox.
 
 ## 2. Core Architecture (v1 — Python Direct Pipeline)
 
-The initial working model runs as an on-demand Python CLI pipeline triggered manually from your Linux terminal:
+The working model is a Python CLI pipeline triggered manually from your Linux terminal or automatically by cron (via `cron-run.sh`):
 
 1. **Email Ingestion Layer (`imaplib` + `email`):**
 
@@ -28,7 +28,7 @@ The initial working model runs as an on-demand Python CLI pipeline triggered man
 
    * Sends the summary email directly back to your own Gmail address via `smtp.gmail.com` using the same App Password, alongside saving a local copy in the `logs/` directory.
 
-4. **Manual CLI Trigger (`argparse` / `click`):**
+4. **CLI Trigger (`argparse`), manual or cron:**
 
    * Invoked directly via a single Python command on the Linux VM, supporting optional flags (such as custom lookback hours or dry-run mode to preview output in the terminal without sending an email).
 
@@ -37,6 +37,14 @@ The initial working model runs as an on-demand Python CLI pipeline triggered man
 Provide this structure to your coding agent so it builds a modular, maintainable Python CLI tool:
 
 * **`gmail-summarizer/`** *(Project root directory on the Linux VM)*
+
+  * **`setup.sh`** — Idempotent bootstrap for a fresh clone on the VM: creates `.venv`, installs dependencies, creates `.env` / `secrets.yaml` templates (mode 600), `logs/`, `state/`.
+
+  * **`summary`** — Launcher; works from any directory and runs `src.main` with the venv's Python.
+
+  * **`cron-run.sh`** — Cron entry point: safe `PATH`, `flock` overlap lock, timestamped output to `logs/cron.log` (rotated at 1 MB), propagates the exit code.
+
+  * **`cron-ctl.sh`** — Manages this project's crontab line only: `install`, `status`, `pause`, `resume`, `remove` (cancel), `stop` (kill a run in progress), `cancel` (both).
 
   * **`.env`** — Environment secrets and configuration (Gmail address, 16-character App Password, LLM Gateway base URL, API key, and target model name). Excluded from Git.
 
@@ -67,9 +75,13 @@ Provide this structure to your coding agent so it builds a modular, maintainable
 * **Single-Pass Batch Pipeline:**
   The Python script fetches all emails within the requested lookback window in a single IMAP session, cleans and truncates the payloads, sends them to your LLM gateway in one batch call for categorization, and emails the resulting digest back to you via SMTP. Keeping the data models (`config.yaml` and `prompts/digest_prompt.md`) cleanly separated from the code makes it straightforward to port the runtime to Rust later without changing your prompts or configuration rules.
 
-## 5. Future Roadmap (Phase 2)
+## 5. Deployment and Scheduling (implemented)
 
-* **Automated Scheduling:** Add `systemd` service and timer units (or a `cron` job) on the Linux VM to run the CLI command automatically at fixed intervals (e.g., every morning at 8:00 AM IST) without manual intervention.
+Clone the repo on the VM, run `./setup.sh`, fill in `.env`, verify with `./summary --check`, then run `./cron-ctl.sh install 0800` (start time as HHMM, 24-hour; or add a crontab entry such as `0 8 * * * /home/USER/gmail-summarizer/cron-run.sh`). Cancel with `./cron-ctl.sh remove`. Set `LOOKBACK_HOURS` equal to the schedule interval, since deduplication is not implemented yet. See `README.md` for details.
+
+## 6. Future Roadmap
+
+* **systemd timer (optional):** An alternative to cron with the same `cron-run.sh` entry point.
 
 * **State Tracking / Deduplication:** Track processed Message-IDs in a lightweight local SQLite database or JSON state file so scheduled runs never re-summarize the same email twice.
 

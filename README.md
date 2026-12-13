@@ -1,6 +1,6 @@
 # Gmail Summarizer
 
-On-demand Python CLI that reads your recent Gmail (read-only), classifies the emails into categories (Financial, Educational, Personal / Action Required, Promotions / Updates), summarizes them with Claude (default `claude-haiku-5-5`) through your LLM gateway, and emails the digest back to you. A copy is saved in `logs/`.
+Python CLI that reads your recent Gmail (read-only), classifies the emails into categories (Financial, Educational, Personal / Action Required, Promotions / Updates), summarizes them with Claude (default `claude-haiku-5-5`) through your LLM gateway, and emails the digest back to you. A copy is saved in `logs/`. Run it by hand, or schedule it with cron on a remote VM (see [Deploy on a remote VM](#deploy-on-a-remote-vm) and [Scheduling with cron](#scheduling-with-cron)).
 
 It can also open **password-protected attachments** (PDF, DOCX/XLSX/PPTX, ZIP) using personal details you provide (PAN, DOB, etc.). These details stay on your machine and are never sent to the LLM.
 
@@ -30,19 +30,16 @@ IMAP is always on for Gmail accounts now. If login fails, check Gmail Settings -
 ### 3. Install
 
 ```bash
-cd ~/Projects/gmail-summarizer
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+git clone <your-repo-url> gmail-summarizer
+cd gmail-summarizer
+./setup.sh
 ```
+
+`setup.sh` is safe to re-run. It creates `.venv`, installs `requirements.txt`, creates `.env` and `secrets.yaml` from the examples if they don't exist (mode 600), and creates `logs/` and `state/`.
 
 ### 4. Configure `.env`
 
-```bash
-cp .env.example .env
-chmod 600 .env
-```
-
-Edit `.env`:
+`./setup.sh` already created `.env` from `.env.example` with mode 600. Edit it:
 
 | Variable               | Required | Description                                                |
 | ---------------------- | -------- | ---------------------------------------------------------- |
@@ -76,12 +73,7 @@ Scalar settings live at the bottom of `.env` (see `.env.example`). Precedence: C
 
 Banks, brokers, and tax portals often send statements as PDFs or ZIPs locked with a password based on your PAN, date of birth, or mobile number.
 
-```bash
-cp secrets.example.yaml secrets.yaml
-chmod 600 secrets.yaml
-```
-
-Fill in `profile:` with what you have (leave the rest blank):
+`./setup.sh` already created `secrets.yaml` from `secrets.example.yaml` (mode 600). Fill in `profile:` with what you have (leave the rest blank):
 
 ```yaml
 profile:
@@ -126,10 +118,10 @@ After filling in `.env`, verify everything first:
 
 Every normal run also does this check first, so a bad gateway URL, API key, model, or Gmail login is reported up front (all problems together) before any email is read.
 
-Run `./summary` from the project directory. It refuses to run from anywhere else:
+`./summary` works from any directory (it switches to its own folder), so absolute paths work in cron too:
 
 ```bash
-cd ~/Projects/gmail-summarizer
+cd <repo dir>
 
 # Preview in the terminal, nothing is emailed (recommended first run)
 ./summary --dry-run
@@ -141,7 +133,7 @@ cd ~/Projects/gmail-summarizer
 ./summary --dry-run --max-emails 10 -v
 ```
 
-Failures print `ERROR: <what went wrong>` followed by `-> <how to fix it>` and exit with code 1 (2 for launcher problems, 130 on Ctrl+C).
+Failures print `ERROR: <what went wrong>` followed by `-> <how to fix it>` and exit with code 1 (2 for launcher problems such as a missing `.venv`, 130 on Ctrl+C). When output is not a terminal (cron), log lines are timestamped.
 
 | Flag               | Description                                                                                                    |
 | ------------------ | -------------------------------------------------------------------------------------------------------------- |
@@ -152,6 +144,109 @@ Failures print `ERROR: <what went wrong>` followed by `-> <how to fix it>` and e
 | `-v`             | Verbose logging                                                                                                |
 
 Digests are saved as `logs/digest-YYYYMMDD-HHMMSS.txt`.
+
+## Deploy on a remote VM
+
+```bash
+git clone <your-repo-url> gmail-summarizer && cd gmail-summarizer
+./setup.sh                 # venv, dependencies, .env + secrets.yaml templates
+nano .env                  # Gmail address, App Password, LLM key, LOOKBACK_HOURS
+./summary --check          # verifies Gmail (IMAP + SMTP) and the LLM gateway
+./summary --dry-run        # preview a digest, nothing is emailed
+./cron-ctl.sh install 0800 # schedule it daily at 08:00 (HHMM, 24-hour); cancel later with ./cron-ctl.sh remove
+```
+
+Requirements on the VM: Python 3.10+ with `venv` (Debian/Ubuntu: `sudo apt install python3-venv`), `cron`, `flock` (part of `util-linux`, installed by default) and outbound access to `imap.gmail.com:993`, `smtp.gmail.com:587` and your LLM gateway.
+
+`.env` and `secrets.yaml` are gitignored, so they are never in the clone. Create them on the VM with `./setup.sh`, or copy them from another machine:
+
+```bash
+scp .env secrets.yaml user@vm:gmail-summarizer/ && ssh user@vm 'chmod 600 gmail-summarizer/.env gmail-summarizer/secrets.yaml'
+```
+
+## Scheduling with cron
+
+The easiest way is `cron-ctl.sh`, which installs, pauses, resumes and cancels the schedule for you (see [Managing the schedule](#managing-the-schedule-start-pause-cancel)). Under the hood, `cron-run.sh` is the single entry point for cron. It sets a safe `PATH`, switches to the repo folder, takes a lock so a slow run is never overlapped by the next one, runs `./summary`, and appends timestamped output to `logs/cron.log` (rotated at 1 MB, one old file kept). Its exit code is the summarizer's exit code. Arguments are passed through to `./summary`.
+
+Install with `./cron-ctl.sh install` (below), or edit the crontab yourself with `crontab -e`:
+
+```cron
+# Daily digest at 08:00 (VM local time), covering the last 24 hours
+0 8 * * * /home/USER/gmail-summarizer/cron-run.sh
+
+# Twice a day, 12 hours each (set LOOKBACK_HOURS=12 in .env, or pass --hours)
+# 0 8,20 * * * /home/USER/gmail-summarizer/cron-run.sh --hours 12
+```
+
+Notes:
+
+- **Use absolute paths** in the crontab. `~` and `$HOME` are not reliable there.
+- **Time zone:** cron uses the VM's zone. Check it with `timedatectl`. To pin one for this entry, add `CRON_TZ=Asia/Kolkata` on its own line above it (supported by Vixie/cronie cron; if yours ignores it, use `sudo timedatectl set-timezone Asia/Kolkata`).
+- **Lookback must match the interval.** There is no deduplication yet, so a 24-hour window on a daily schedule is exact. A window longer than the interval re-summarizes emails, and a shorter one misses them. `state/summarized.jsonl` is written but not yet read.
+- **Where to look:** `logs/cron.log` (run status and errors), `logs/digest-*.txt` (copy of every digest), `grep CRON /var/log/syslog` (did cron start the job; on systemd-only systems `journalctl -u cron`).
+- **Skipped runs:** if the previous run is still going, the log says `previous run still active, skipping` and exits 0.
+- **Failures** appear in `logs/cron.log` as the usual `ERROR:` / `->` lines followed by `FAILED (exit N)`. Run `./summary --check` by hand to diagnose.
+- Cron never needs your shell profile or the venv to be activated. The launcher uses `.venv/bin/python` directly.
+
+### Managing the schedule (start, pause, cancel)
+
+The start time is HHMM in 24-hour format and is read in the VM's time zone (`timedatectl`). Valid range is `0000` to `2359`; always use four digits (`0905`, not `905`). `install` prints the resulting time and cron line so you can confirm it.
+
+`cron-ctl.sh` only touches its own crontab line (tagged with this folder's path). Your other cron jobs are never modified. It works from any directory.
+
+| Command | What it does |
+| ------- | ------------ |
+| `./cron-ctl.sh install` | Schedule daily at the default start time, 08:00 (VM time). Replaces any existing entry for this folder |
+| `./cron-ctl.sh install HHMM` | Schedule daily at a start time in **24-hour HHMM** format (VM time), e.g. `0830` = 08:30, `1745` = 17:45, `0000` = midnight |
+| `./cron-ctl.sh install HHMM --hours 24` | Start time plus optional `./summary` arguments |
+| `./cron-ctl.sh install "0 8,20 * * *" --hours 12` | Full 5-field cron schedule (quoted) instead of a time, for several runs a day or specific weekdays |
+| `./cron-ctl.sh status` | Show active / paused / not installed, whether a run is in progress, and the last 3 log lines |
+| `./cron-ctl.sh pause` | Keep the entry but disable it (commented out) |
+| `./cron-ctl.sh resume` | Re-enable a paused entry |
+| `./cron-ctl.sh remove` | **Cancel the schedule**: delete the entry. Nothing runs automatically afterwards |
+| `./cron-ctl.sh stop` | Stop a run that is in progress right now (a digest is only emailed at the very end, so nothing partial is sent) |
+| `./cron-ctl.sh cancel` | `remove` + `stop`: cancel everything |
+| `./cron-ctl.sh help` | Show usage |
+
+Manual alternatives: `crontab -l` lists entries; `crontab -e` and delete the line to cancel; `crontab -r` removes **all** your cron jobs, not just this one, so avoid it on a shared account. To pause without the script, put `#` at the start of the line.
+
+Test the cron setup without waiting: `/home/USER/gmail-summarizer/cron-run.sh --dry-run`, then read `logs/cron.log`.
+
+## All commands at a glance
+
+```bash
+# Setup (once per clone / VM)
+./setup.sh                                  # venv, dependencies, .env and secrets.yaml templates
+
+# Run by hand
+./summary --check                           # test Gmail (IMAP+SMTP) and LLM gateway, then exit
+./summary --dry-run                         # preview digest, don't email (still saved to logs/)
+./summary                                   # run now, email the digest (window = LOOKBACK_HOURS)
+./summary --hours 48                        # custom lookback window
+./summary --max-emails 10                   # cap emails processed
+./summary -v                                # debug logging with tracebacks
+./summary --dry-run --max-emails 10 -v      # flags combine
+
+# Run the way cron does (lock + logs/cron.log + exit code)
+./cron-run.sh                               # same flags as ./summary are accepted, e.g. --dry-run
+
+# Schedule
+./cron-ctl.sh install                       # start the schedule, daily at 08:00
+./cron-ctl.sh install 1745                  # daily at a start time, HHMM 24-hour (VM time zone)
+./cron-ctl.sh install "0 8,20 * * *" --hours 12   # full cron expression + summary args
+./cron-ctl.sh status                        # active / paused / not installed, run in progress
+./cron-ctl.sh pause | resume                # temporarily disable / re-enable
+./cron-ctl.sh remove                        # cancel the schedule
+./cron-ctl.sh stop                          # kill a run in progress
+./cron-ctl.sh cancel                        # remove + stop
+
+# Inspect
+tail -f logs/cron.log                       # live cron run output
+ls -t logs/digest-*.txt | head              # saved digests
+tail state/summarized.jsonl                 # records of summarized emails
+```
+
+Exit codes of `./summary` and `./cron-run.sh`: `0` success (or no emails), `1` error (message printed as `ERROR:` / `->`), `2` launcher problem (missing `.venv`), `130` Ctrl+C.
 
 ## Digest layout
 
@@ -181,7 +276,7 @@ If the LLM cuts a batch off (`max_tokens`) or the batch exceeds the model's cont
 
 By default the lookback is the last 24 hours (`LOOKBACK_HOURS` in `.env`, or `--hours`).
 
-After a digest is **sent**, one JSON line per email is appended to `state/summarized.jsonl`: Message-ID, sender, subject, email date, category, action flag, and when it was summarized. Bodies and attachment text are never stored. `state/` is gitignored. Dry runs don't write records. Nothing reads this file yet; it's the base for Phase 2 deduplication.
+After a digest is **sent**, one JSON line per email is appended to `state/summarized.jsonl`: Message-ID, sender, subject, email date, category, action flag, and when it was summarized. Bodies and attachment text are never stored. `state/` is gitignored. Dry runs don't write records. Nothing reads this file yet; it's the base for Message-ID deduplication (roadmap).
 
 ## Project layout
 
@@ -190,14 +285,17 @@ After a digest is **sent**, one JSON line per email is appended to `state/summar
 secrets.yaml / .example    personal details for attachment passwords
 config.yaml                categories, limits, ignore list
 prompts/digest_prompt.md   LLM system and user prompt
-summary                    launcher script (run as ./summary)
+summary                    launcher script (works from any directory)
+setup.sh                   one-time bootstrap for a fresh clone / VM
+cron-run.sh                cron entry point (lock, logging, exit code)
+cron-ctl.sh                install / pause / resume / remove / stop the cron schedule
 src/main.py                CLI entry point
 src/imap_client.py         read-only IMAP fetch and parsing
 src/attachments.py         attachment text extraction and unlocking
 src/secrets_store.py       password candidate generation
 src/summarizer.py          LLM call
 src/smtp_sender.py         digest rendering and sending
-logs/                      saved digests (gitignored)
+logs/                      saved digests and cron.log (gitignored)
 state/                     summarized.jsonl references (gitignored)
 ```
 
@@ -216,14 +314,22 @@ Run `./summary --check` first. It names the failing piece:
 - **`No emails in the last Nh`**: widen `--hours`, or check `ignore_senders` and `mailbox`.
 - **LLM 400 error about `output_config`**: set `LLM_EFFORT=none` in `.env`.
 - **`Even a single email did not fit`**: raise `LLM_MAX_TOKENS` or lower `BODY_CHAR_LIMIT` / `ATTACHMENT_CHAR_LIMIT`. Larger batches are split automatically.
+- **Cron: nothing happens**: check `grep CRON /var/log/syslog` and `logs/cron.log`. Make sure the crontab uses the absolute path to `cron-run.sh` and the file is executable (`chmod +x cron-run.sh`; `./setup.sh` does this).
+- **`virtualenv not found` (exit 2)**: run `./setup.sh` in the repo folder.
+- **`.env not found` in cron.log**: `.env` is not in git; run `./setup.sh` and fill it in, or `scp` it over.
+- **`previous run still active, skipping`**: normal if a run takes longer than the interval. If it repeats forever, look for a hung `python -m src.main` process.
+- **Want to cancel the schedule**: `./cron-ctl.sh remove` (or `cancel` to also stop a run in progress). Confirm with `./cron-ctl.sh status` and `crontab -l`.
+- **`cron-ctl.sh install` says crontab not found**: install cron (`sudo apt install cron`) and make sure the service is running (`systemctl status cron`).
+- **Digest arrives at the wrong hour**: the VM time zone differs from yours; see `timedatectl` and `CRON_TZ` above.
 - **Attachment says "password-protected ... could not be opened"**: add the right template or a `sender_rules` entry in `secrets.yaml`. Use `-v` to see warnings.
 
 ## Security notes
 
-- `.env` and `secrets.yaml` are gitignored. Keep them `chmod 600`.
+- `.env` and `secrets.yaml` are gitignored and live only on the VM. Never commit them; copy them with `scp` and keep them `chmod 600` (`cron-run.sh` also runs with `umask 077`, so logs and state are private).
+- `logs/` contains digest text and `state/` contains email references. Restrict access to the VM user.
 - Email content is sent to your LLM gateway. Review `ignore_senders` for anything you don't want summarized.
 - The prompt tells the model to treat email text as data, not instructions.
 
-## Roadmap (Phase 2)
+## Roadmap
 
-Scheduling via `systemd` timer or cron, Message-ID deduplication, Telegram/Slack/Discord notifications, and an optional Rust port that reuses the same `.env`, `config.yaml`, and prompt files.
+Done: cron scheduling (`cron-run.sh`, `cron-ctl.sh`). Next: Message-ID deduplication (read `state/summarized.jsonl`, so the lookback no longer has to match the interval), a `systemd` timer alternative, Telegram/Slack/Discord notifications, and an optional Rust port that reuses the same `.env`, `config.yaml`, and prompt files.

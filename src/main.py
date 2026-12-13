@@ -170,7 +170,8 @@ def main() -> int:
     a = ap.parse_args()
     if (a.hours is not None and a.hours <= 0) or (a.max_emails is not None and a.max_emails <= 0):
         ap.error("--hours and --max-emails must be positive")
-    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)s: %(message)s")
+    fmt = "%(levelname)s: %(message)s" if sys.stderr.isatty() else "%(asctime)s %(levelname)s: %(message)s"
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format=fmt)
     for noisy in ("pypdf", "httpx", "httpx2", "httpcore", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING if a.verbose else logging.ERROR)
     try:

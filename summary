@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
-# Gmail summarizer launcher. Must be run from the project directory: ./summary
+# Gmail summarizer launcher. Works from any directory (interactive shell or cron): ./summary
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-if [ "$(pwd -P)" != "$DIR" ]; then
-  echo "error: run this from the project directory:" >&2
-  echo "  cd $DIR && ./summary $*" >&2
-  exit 2
-fi
+cd "$DIR"
 if [ ! -x "$DIR/.venv/bin/python" ]; then
   echo "error: virtualenv not found. Set it up first:" >&2
-  echo "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+  echo "  $DIR/setup.sh" >&2
   exit 2
 fi
 exec "$DIR/.venv/bin/python" -m src.main "$@"
