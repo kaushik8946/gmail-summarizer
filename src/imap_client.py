@@ -139,10 +139,13 @@ def connect(addr: str, app_password: str) -> imaplib.IMAP4_SSL:
 
 
 def fetch_recent(addr: str, app_password: str, hours: int, cfg: dict, secrets: Secrets,
-                 issues: list[str] | None = None) -> list[Mail]:
+                 issues: list[str] | None = None, seen: set[str] | None = None) -> list[Mail]:
+    """`seen`: Message-IDs already summarized; those emails are skipped before parsing."""
     issues = issues if issues is not None else []
+    seen = seen or set()
     capped = 0
     ignored = 0
+    duplicates = 0
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     ignore = {s.lower() for s in cfg.get("ignore_senders", [])}
     mailbox = cfg.get("mailbox", "INBOX")
@@ -174,6 +177,9 @@ def fetch_recent(addr: str, app_password: str, hours: int, cfg: dict, secrets: S
                 if is_own_digest(msg, addr):   # never summarize previous summary mails
                     ignored += 1
                     continue
+                if seen and _h(msg["Message-ID"]).strip() in seen:   # already in an earlier digest
+                    duplicates += 1
+                    continue
                 m = _parse(msg, len(mails) + 1, cfg, secrets)
             except (imaplib.IMAP4.abort, socket.timeout, TimeoutError, ConnectionError):
                 raise
@@ -196,6 +202,8 @@ def fetch_recent(addr: str, app_password: str, hours: int, cfg: dict, secrets: S
             pass
     if ignored:
         log.info("ignored %d previous digest email(s)", ignored)
+    if duplicates:
+        log.info("skipped %d email(s) already summarized in earlier digests", duplicates)
     if capped:
         issues.append(f"Reached MAX_EMAILS={cfg['max_emails']}: up to {capped} older message(s) in the window were "
                       "not processed. Raise MAX_EMAILS in .env or use --max-emails.")

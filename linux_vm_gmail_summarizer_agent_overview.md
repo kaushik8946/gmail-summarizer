@@ -56,6 +56,8 @@ Provide this structure to your coding agent so it builds a modular, maintainable
 
   * **`src/`** *(Core Python application modules)*
 
+    * **`accounts.py`** — Loads one or more Gmail accounts from `.env` (`GMAIL_ADDRESS`, `GMAIL_ADDRESS_2`, ...); `main.py` runs the same pipeline for each, with per-account deduplication and failure isolation.
+
     * **`main.py`** — CLI entry point that parses optional command-line arguments (e.g., `--hours`, `--dry-run`), loads configuration, orchestrates IMAP fetching, calls the summarizer, and triggers self-email delivery.
 
     * **`imap_client.py`** — Connects to `imap.gmail.com` in read-only mode, filters messages by date/criteria, decodes MIME headers/bodies, strips HTML tags into clean plain text, and returns structured email dataclasses/dictionaries.
@@ -77,13 +79,13 @@ Provide this structure to your coding agent so it builds a modular, maintainable
 
 ## 5. Deployment and Scheduling (implemented)
 
-Clone the repo on the VM, run `./setup.sh`, fill in `.env`, verify with `./summary --check`, then run `./cron-ctl.sh install 0800` (start time as HHMM, 24-hour; or add a crontab entry such as `0 8 * * * /home/USER/gmail-summarizer/cron-run.sh`). Cancel with `./cron-ctl.sh remove`. Set `LOOKBACK_HOURS` equal to the schedule interval, since deduplication is not implemented yet. See `README.md` for details.
+Clone the repo on the VM, run `./setup.sh`, fill in `.env`, verify with `./summary --check`, then run `./cron-ctl.sh install 0800` (start time as HHMM, 24-hour; or add a crontab entry such as `0 8 * * * /home/USER/gmail-summarizer/cron-run.sh`). Cancel with `./cron-ctl.sh remove`. Message-ID deduplication (`state/summarized.jsonl`) means emails are summarized at most once, so `LOOKBACK_HOURS` only needs to be at least as long as the schedule interval. See `README.md` for details.
 
 ## 6. Future Roadmap
 
 * **systemd timer (optional):** An alternative to cron with the same `cron-run.sh` entry point.
 
-* **State Tracking / Deduplication:** Track processed Message-IDs in a lightweight local SQLite database or JSON state file so scheduled runs never re-summarize the same email twice.
+* **State pruning / SQLite (optional):** Deduplication is implemented with the JSON-lines file `state/summarized.jsonl`; move to SQLite or prune old entries if it ever grows large.
 
 * **Multi-Channel Notifications:** Extend `smtp_sender.py` into a multi-channel notifier supporting Telegram, Slack, or Discord webhooks alongside self-email delivery.
 

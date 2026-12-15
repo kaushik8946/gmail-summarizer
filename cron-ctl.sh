@@ -52,7 +52,7 @@ cmd_install() {
   local line="$sched $DIR/cron-run.sh${*:+ $*} $TAG"
   { others; echo "$line"; } | write || exit 1
   echo "Scheduled: $line"
-  echo "Keep LOOKBACK_HOURS (or --hours) equal to the interval. Check time zone: timedatectl"
+  echo "Keep LOOKBACK_HOURS (or --hours) at least as long as the interval; duplicates are skipped. Check time zone: timedatectl"
 }
 
 cmd_status() {

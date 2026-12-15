@@ -67,20 +67,29 @@ def check_llm(env: dict, model: str, cfg: dict) -> None:
         raise translate(e, model, base) from e
 
 
-def run(env: dict, model: str, cfg: dict, with_smtp: bool) -> bool:
-    checks = [("Gmail IMAP (read mail)", lambda: check_imap(env["GMAIL_ADDRESS"], env["GMAIL_APP_PASSWORD"]))]
-    if with_smtp:
-        checks.append(("Gmail SMTP (send digest)", lambda: check_smtp(env["GMAIL_ADDRESS"], env["GMAIL_APP_PASSWORD"])))
-    checks.append((f"LLM gateway ({model})", lambda: check_llm(env, model, cfg)))
+def run(accounts: list, env: dict, model: str, cfg: dict, with_smtp: bool) -> tuple[set[str], bool]:
+    """Check every account and the LLM. Returns (addresses of accounts that failed, llm_ok); prints all problems."""
+    llm_name = f"LLM gateway ({model})"
+    checks = []   # (label, owner address or None for the LLM, check function)
+    for acct in accounts:
+        checks.append((f"Gmail IMAP (read mail) - {acct.address}", acct.address, lambda a=acct: check_imap(a.address, a.password)))
+        if with_smtp:
+            checks.append((f"Gmail SMTP (send digest) - {acct.address}", acct.address, lambda a=acct: check_smtp(a.address, a.password)))
+    checks.append((llm_name, None, lambda: check_llm(env, model, cfg)))
     failures = []
-    for name, fn in checks:
+    bad_accounts: set[str] = set()
+    for name, owner, fn in checks:
         try:
             fn()
             log.info("OK   %s", name)
         except AppError as e:
             failures.append((name, e))
+            if owner:
+                bad_accounts.add(owner)
         except Exception as e:  # never let a check crash the run
             failures.append((name, AppError(f"{type(e).__name__}: {e}")))
+            if owner:
+                bad_accounts.add(owner)
     if failures:
         import sys
         print(f"\nSetup check failed ({len(failures)} problem{'s' if len(failures) > 1 else ''}):", file=sys.stderr)
@@ -88,5 +97,4 @@ def run(env: dict, model: str, cfg: dict, with_smtp: bool) -> bool:
             print(f"\n  FAIL {name}\n       {e}", file=sys.stderr)
             if e.hint:
                 print(f"       -> {e.hint}", file=sys.stderr)
-        return False
-    return True
+    return bad_accounts, not any(n == llm_name for n, _ in failures)

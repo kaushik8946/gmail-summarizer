@@ -6,6 +6,7 @@ It can also open **password-protected attachments** (PDF, DOCX/XLSX/PPTX, ZIP) u
 
 ## How it works
 
+0. **Accounts** (`src/accounts.py`): reads `GMAIL_ADDRESS` plus any `GMAIL_ADDRESS_2`, `_3`, ... and runs steps 1-4 for each.
 1. **Fetch** (`src/imap_client.py`): connects to `imap.gmail.com` in read-only mode, so read/unread flags are not changed. Keeps emails within the lookback window, converts HTML to text, and trims long bodies.
 2. **Attachments** (`src/attachments.py`, `src/secrets_store.py`): extracts text from attachments. For protected files it tries passwords generated from `secrets.yaml`.
 3. **Summarize** (`src/summarizer.py`): one batch call to the Anthropic SDK against your gateway `base_url`, with the prompt in `prompts/digest_prompt.md`.
@@ -43,12 +44,13 @@ cd gmail-summarizer
 
 | Variable               | Required | Description                                                |
 | ---------------------- | -------- | ---------------------------------------------------------- |
-| `GMAIL_ADDRESS`      | yes      | Your Gmail address                                         |
+| `GMAIL_ADDRESS`      | yes      | Your (primary) Gmail address. More accounts: see [Multiple Gmail accounts](#multiple-gmail-accounts) |
 | `GMAIL_APP_PASSWORD` | yes      | The 16-character App Password                              |
 | `LLM_API_KEY`        | yes      | API key for your gateway or Anthropic                      |
 | `LLM_BASE_URL`       | no       | Gateway URL. Leave empty to use the Anthropic API directly |
 | `LLM_MODEL`          | no       | Defaults to `claude-haiku-5-5`                           |
 | `DIGEST_TO`          | no       | Where to send the digest. Defaults to `GMAIL_ADDRESS`    |
+| `GMAIL_ADDRESS_2`, `GMAIL_APP_PASSWORD_2`, `DIGEST_TO_2` (then `_3`, `_4`, ...) | no | Additional Gmail accounts, same operation for each |
 
 ### 5. Tuning (optional)
 
@@ -138,6 +140,8 @@ Failures print `ERROR: <what went wrong>` followed by `-> <how to fix it>` and e
 | Flag               | Description                                                                                                    |
 | ------------------ | -------------------------------------------------------------------------------------------------------------- |
 | `--hours N`      | Lookback window in hours                                                                                       |
+| `--account EMAIL` | Process only this configured Gmail account (default: all accounts)                                            |
+| `--no-dedup`     | Include emails already summarized in earlier digests (skipped by default)                                      |
 | `--check`        | Only test Gmail (IMAP + SMTP) and the LLM gateway, report every problem, then exit. Use after editing `.env` |
 | `--dry-run`      | Print the digest and save to `logs/`, don't send                                                             |
 | `--max-emails N` | Override `MAX_EMAILS`                                                                                        |
@@ -174,7 +178,7 @@ Install with `./cron-ctl.sh install` (below), or edit the crontab yourself with 
 # Daily digest at 08:00 (VM local time), covering the last 24 hours
 0 8 * * * /home/USER/gmail-summarizer/cron-run.sh
 
-# Twice a day, 12 hours each (set LOOKBACK_HOURS=12 in .env, or pass --hours)
+# Twice a day (12h window; a wider --hours is also fine, duplicates are skipped)
 # 0 8,20 * * * /home/USER/gmail-summarizer/cron-run.sh --hours 12
 ```
 
@@ -182,7 +186,7 @@ Notes:
 
 - **Use absolute paths** in the crontab. `~` and `$HOME` are not reliable there.
 - **Time zone:** cron uses the VM's zone. Check it with `timedatectl`. To pin one for this entry, add `CRON_TZ=Asia/Kolkata` on its own line above it (supported by Vixie/cronie cron; if yours ignores it, use `sudo timedatectl set-timezone Asia/Kolkata`).
-- **Lookback must match the interval.** There is no deduplication yet, so a 24-hour window on a daily schedule is exact. A window longer than the interval re-summarizes emails, and a shorter one misses them. `state/summarized.jsonl` is written but not yet read.
+- **Lookback no longer has to match the interval.** Emails already in a sent digest are skipped (see [Deduplication](#deduplication)), so a wider window is safe and acts as a safety margin: with a daily schedule, `LOOKBACK_HOURS=48` still catches mail from a missed run (VM down, cron paused) without repeating anything. A window *shorter* than the interval still misses mail, so keep it at least as long as the gap between runs.
 - **Where to look:** `logs/cron.log` (run status and errors), `logs/digest-*.txt` (copy of every digest), `grep CRON /var/log/syslog` (did cron start the job; on systemd-only systems `journalctl -u cron`).
 - **Skipped runs:** if the previous run is still going, the log says `previous run still active, skipping` and exits 0.
 - **Failures** appear in `logs/cron.log` as the usual `ERROR:` / `->` lines followed by `FAILED (exit N)`. Run `./summary --check` by hand to diagnose.
@@ -222,7 +226,9 @@ Test the cron setup without waiting: `/home/USER/gmail-summarizer/cron-run.sh --
 ./summary --check                           # test Gmail (IMAP+SMTP) and LLM gateway, then exit
 ./summary --dry-run                         # preview digest, don't email (still saved to logs/)
 ./summary                                   # run now, email the digest (window = LOOKBACK_HOURS)
-./summary --hours 48                        # custom lookback window
+./summary --hours 48                        # custom lookback window (already-summarized emails are skipped)
+./summary --account partner@gmail.com       # only one of several configured accounts
+./summary --no-dedup                        # include emails already summarized in earlier digests
 ./summary --max-emails 10                   # cap emails processed
 ./summary -v                                # debug logging with tracebacks
 ./summary --dry-run --max-emails 10 -v      # flags combine
@@ -276,7 +282,49 @@ If the LLM cuts a batch off (`max_tokens`) or the batch exceeds the model's cont
 
 By default the lookback is the last 24 hours (`LOOKBACK_HOURS` in `.env`, or `--hours`).
 
-After a digest is **sent**, one JSON line per email is appended to `state/summarized.jsonl`: Message-ID, sender, subject, email date, category, action flag, and when it was summarized. Bodies and attachment text are never stored. `state/` is gitignored. Dry runs don't write records. Nothing reads this file yet; it's the base for Message-ID deduplication (roadmap).
+After a digest is **sent**, one JSON line per email is appended to `state/summarized.jsonl`: Message-ID, sender, subject, email date, category, action flag, and when it was summarized. Bodies and attachment text are never stored. `state/` is gitignored. Dry runs don't write records.
+
+## Multiple Gmail accounts
+
+Add more accounts to `.env` with numbered variables. Each needs its own App Password (create it while signed in to that account, with 2-Step Verification on):
+
+```bash
+GMAIL_ADDRESS=you@gmail.com
+GMAIL_APP_PASSWORD=abcdefghijklmnop
+
+GMAIL_ADDRESS_2=partner@gmail.com
+GMAIL_APP_PASSWORD_2=wxyzwxyzwxyzwxyz
+DIGEST_TO_2=you@gmail.com            # optional
+
+GMAIL_ADDRESS_3=work@gmail.com
+GMAIL_APP_PASSWORD_3=qrstqrstqrstqrst
+```
+
+Every `./summary` run, scheduled or manual, then does the same thing for **each account in turn**: read-only fetch, deduplicate, summarize with the same categories and settings, save a copy to `logs/`, and email the digest. All accounts share the one LLM gateway and the same `config.yaml`, `ignore_senders` and `secrets.yaml` (attachment passwords).
+
+- **One digest per account.** Subject is `Gmail Digest - <time> (N emails, last Hh) - <account>`, and the digest header shows the account. Saved copies are `logs/digest-YYYYMMDD-HHMMSS-<user>-<domain>.txt` when more than one account is configured (single-account setups keep the old name and subject).
+- **Where it is sent.** By default each digest is sent from and to its own account. Set `DIGEST_TO_n` to send an account's digest elsewhere, e.g. everything to your main inbox. `DIGEST_TO` applies to the primary account only.
+- **Numbering.** `_2`, `_3`, ... Gaps are fine (`_2` then `_4`). An extra account with both address and password blank is ignored, so you can leave a template in place. A half-filled one (address without password) is an error. The same address twice is an error.
+- **Failures are isolated.** `--check` tests Gmail IMAP and SMTP for every account plus the LLM once and reports all problems together. In a normal run, an account that fails its check or errors while running is reported and skipped, and the others still complete. The run then prints `Accounts: N ok, M failed (...)` and exits `1` if any account failed (so `logs/cron.log` shows `FAILED`). If the LLM check fails, nothing runs.
+- **Deduplication is per account.** The same email sent to two of your accounts has one Message-ID but is summarized in each account's digest. Records in `state/summarized.jsonl` carry an `account` field. Older records without it are treated as belonging to the primary account.
+- **One account only:** `./summary --account partner@gmail.com` (also works with `--check`, `--dry-run`, and via `./cron-run.sh --account ...`). Match is case-insensitive.
+- **Cost:** the LLM is called once per account with new mail, so more accounts use proportionally more tokens. `MAX_EMAILS` is per account.
+- **Time zone and schedule** are shared: one cron entry covers all accounts. To use different schedules, install separate entries with `--account`, e.g. `./cron-ctl.sh install 0800 --account you@gmail.com` (note `install` replaces the entry for this folder, so for several schedules add the lines with `crontab -e`).
+
+To remove an account, delete or blank its lines in `.env`. Its records stay in `state/` and are harmless.
+
+## Deduplication
+
+Before each run, the Message-IDs in `state/summarized.jsonl` for the account being processed are loaded, and any fetched email whose `Message-ID` is in that set is skipped before it is parsed. So an email appears in at most one **sent** digest, whatever `LOOKBACK_HOURS` or `--hours` is.
+
+- Only **sent** digests count. `--dry-run` writes no records, so previews never hide emails from the real run.
+- Skipped duplicates don't count toward `MAX_EMAILS`, and the log says how many were skipped.
+- If every email in the window was already summarized, the run prints `No new emails ...` and sends nothing.
+- `--no-dedup` ignores the records for one run, e.g. `./summary --no-dedup --hours 24` to rebuild a digest. Sending it records the emails again, which is harmless.
+- Emails without a `Message-ID` header can't be matched, so they are always included.
+- To start fresh, delete `state/summarized.jsonl` (or move it aside). A missing or partly damaged file never fails a run: bad lines are skipped.
+- The file grows by one line per email (about 400 bytes) and is read in full each run, which is fine for years of normal use. Trim old lines if it ever gets large; only IDs inside your lookback window matter.
+- If a run emails the digest but crashes before writing the record, those emails can repeat next time. The record is written right after sending, so this window is tiny.
 
 ## Project layout
 
@@ -290,13 +338,14 @@ setup.sh                   one-time bootstrap for a fresh clone / VM
 cron-run.sh                cron entry point (lock, logging, exit code)
 cron-ctl.sh                install / pause / resume / remove / stop the cron schedule
 src/main.py                CLI entry point
+src/accounts.py            Gmail account list (primary + numbered extras)
 src/imap_client.py         read-only IMAP fetch and parsing
 src/attachments.py         attachment text extraction and unlocking
 src/secrets_store.py       password candidate generation
 src/summarizer.py          LLM call
 src/smtp_sender.py         digest rendering and sending
 logs/                      saved digests and cron.log (gitignored)
-state/                     summarized.jsonl references (gitignored)
+state/                     summarized.jsonl: Message-IDs used for deduplication (gitignored)
 ```
 
 ## Troubleshooting
@@ -308,6 +357,8 @@ Run `./summary --check` first. It names the failing piece:
 - **Invalid gateway: ... not an API reply**: `LLM_BASE_URL` points at a web page, or ends with `/v1` (the SDK adds it).
 - **Invalid API key (401)**: fix `LLM_API_KEY`.
 - **404 / unknown model**: fix `LLM_MODEL` or the URL path.
+- **One of several accounts fails**: the other accounts still run; fix the named account's `GMAIL_ADDRESS_n` / `GMAIL_APP_PASSWORD_n`. The run exits 1 until all accounts succeed.
+- **`Missing in .env: GMAIL_APP_PASSWORD_2`**: an extra account has an address but no password (or the reverse). Fill both or delete both lines.
 - **Gmail: Invalid address or App Password / App Password required / IMAP disabled / sign-in blocked**: each has its own message with the fix.
 - **`Missing in .env`**: fill in the required variables above.
 - **IMAP/SMTP `AUTHENTICATIONFAILED` or `535`**: use the App Password, not your normal password, and make sure 2-Step Verification is on.
@@ -325,11 +376,11 @@ Run `./summary --check` first. It names the failing piece:
 
 ## Security notes
 
-- `.env` and `secrets.yaml` are gitignored and live only on the VM. Never commit them; copy them with `scp` and keep them `chmod 600` (`cron-run.sh` also runs with `umask 077`, so logs and state are private).
+- `.env` (all accounts' App Passwords) and `secrets.yaml` are gitignored and live only on the VM. Never commit them; copy them with `scp` and keep them `chmod 600` (`cron-run.sh` also runs with `umask 077`, so logs and state are private).
 - `logs/` contains digest text and `state/` contains email references. Restrict access to the VM user.
 - Email content is sent to your LLM gateway. Review `ignore_senders` for anything you don't want summarized.
 - The prompt tells the model to treat email text as data, not instructions.
 
 ## Roadmap
 
-Done: cron scheduling (`cron-run.sh`, `cron-ctl.sh`). Next: Message-ID deduplication (read `state/summarized.jsonl`, so the lookback no longer has to match the interval), a `systemd` timer alternative, Telegram/Slack/Discord notifications, and an optional Rust port that reuses the same `.env`, `config.yaml`, and prompt files.
+Done: cron scheduling (`cron-run.sh`, `cron-ctl.sh`) and Message-ID deduplication. Next: a `systemd` timer alternative, pruning old `state/summarized.jsonl` entries, Telegram/Slack/Discord notifications, and an optional Rust port that reuses the same `.env`, `config.yaml`, and prompt files.

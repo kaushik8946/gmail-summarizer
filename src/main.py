@@ -11,13 +11,13 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
-from . import imap_client, issues as issues_mod, preflight, smtp_sender, store, summarizer
+from . import accounts as accounts_mod, imap_client, issues as issues_mod, preflight, smtp_sender, store, summarizer
 from .errors import AppError
 from .secrets_store import load_secrets
 
 ROOT = Path(__file__).resolve().parent.parent
-REQUIRED_ENV = ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "LLM_API_KEY")
-PLACEHOLDERS = {"you@gmail.com", "abcdefghijklmnop", "your-gateway-key"}
+REQUIRED_ENV = ("LLM_API_KEY",)
+PLACEHOLDERS = {"your-gateway-key"}
 
 
 # name in .env -> (key in cfg, type, default). Precedence: CLI flag > .env > config.yaml > default.
@@ -92,72 +92,110 @@ def load_env() -> dict:
     if not env_file.exists():
         raise AppError(".env not found", "Create it:  cp .env.example .env  then fill in the values")
     load_dotenv(env_file)
-    env = {k: os.environ.get(k, "").strip() for k in (*REQUIRED_ENV, "LLM_MODEL", "LLM_BASE_URL", "DIGEST_TO")}
+    env = {k: os.environ.get(k, "").strip() for k in (*REQUIRED_ENV, "LLM_MODEL", "LLM_BASE_URL")}
     missing = [k for k in REQUIRED_ENV if not env[k]]
     if missing:
         raise AppError(f"Missing in .env: {', '.join(missing)}", "Fill them in (see .env.example)")
     placeholder = [k for k in REQUIRED_ENV if env[k] in PLACEHOLDERS]
     if placeholder:
         raise AppError(f".env still has placeholder values for: {', '.join(placeholder)}", "Replace them with real values")
-    env["GMAIL_APP_PASSWORD"] = env["GMAIL_APP_PASSWORD"].replace(" ", "")
-    if len(env["GMAIL_APP_PASSWORD"]) != 16:
-        logging.warning("GMAIL_APP_PASSWORD is %d chars (App Passwords are 16); login may fail",
-                        len(env["GMAIL_APP_PASSWORD"]))
-    if "@" not in env["GMAIL_ADDRESS"]:
-        raise AppError("GMAIL_ADDRESS is not an email address")
     if env["LLM_BASE_URL"] and not env["LLM_BASE_URL"].startswith(("http://", "https://")):
         raise AppError("LLM_BASE_URL must start with http:// or https://")
     return env
 
 
-def run(a) -> int:
-    env = load_env()          # also loads .env into os.environ, so settings below can read it
-    cfg = load_config(a)
-    hours = a.hours or cfg["lookback_hours"]
-    model = env["LLM_MODEL"] or "claude-haiku-5-5"
-    secrets = load_secrets(ROOT / "secrets.yaml")
-
-    logging.info("Checking Gmail and LLM gateway access...")
-    if not preflight.run(env, model, cfg, with_smtp=(not a.dry_run) or a.check):
-        return 1
-    if a.check:
-        print("\nAll checks passed. Ready to run.")
-        return 0
-
-    unl = [n for n, (k, _, _) in SETTINGS.items() if n in UNLIMITABLE and cfg[k] is None]
-    if unl:
-        logging.info("No limit set for: %s (large mailboxes use more tokens and may exceed the model's context)", ", ".join(unl))
-    logging.info("Fetching emails from the last %sh (read-only)...", hours)
+def process_account(acct: accounts_mod.Account, many: bool, a, env: dict, cfg: dict, secrets, hours: int, model: str) -> int:
+    """Fetch, summarize and deliver one account's digest. Returns the number of emails summarized."""
     issues: list[str] = []
-    mails = imap_client.fetch_recent(env["GMAIL_ADDRESS"], env["GMAIL_APP_PASSWORD"], hours, cfg, secrets, issues)
+    seen = set() if a.no_dedup else store.load_seen(acct.address, include_legacy=acct.is_primary)
+    if seen:
+        logging.debug("%s: %d previously summarized Message-IDs loaded", acct.address, len(seen))
+    logging.info("[%s] Fetching emails from the last %sh (read-only)...", acct.address, hours)
+    mails = imap_client.fetch_recent(acct.address, acct.password, hours, cfg, secrets, issues, seen)
     if not mails:
-        print(f"No emails in the last {hours}h.")
+        print(f"[{acct.address}] No new emails in the last {hours}h."
+              + ("" if a.no_dedup else " (already-summarized ones are skipped; use --no-dedup to include them)"))
         return 0
 
     now = datetime.now()
     window = f"last {hours}h ending {now:%Y-%m-%d %H:%M}"
-    logging.info("Summarizing %d emails with %s...", len(mails), model)
+    logging.info("[%s] Summarizing %d emails with %s...", acct.address, len(mails), model)
     digest = summarizer.summarize(mails, cfg, window, env["LLM_BASE_URL"], env["LLM_API_KEY"], model)
     issues += issues_mod.collect(mails, digest, secrets, cfg)
-    text, html = smtp_sender.render(digest, mails, cfg["categories"], issues, {"when": now, "hours": hours})
+    text, html = smtp_sender.render(digest, mails, cfg["categories"], issues,
+                                    {"when": now, "hours": hours, "account": acct.address if many else ""})
     flagged = f", {len(issues)} issue(s)" if issues else ""
     subject = f"{imap_client.DIGEST_SUBJECT_PREFIX}{now:%Y-%m-%d %H:%M} ({len(mails)} emails, last {hours}h{flagged})"
+    if many:
+        subject += f" - {acct.address}"
 
     try:
         logs = ROOT / "logs"
         logs.mkdir(exist_ok=True)
-        (logs / f"digest-{now:%Y%m%d-%H%M%S}.txt").write_text(f"{subject}\n\n{text}")
+        tag = f"-{acct.address.split('@')[0]}-{acct.address.split('@')[-1].split('.')[0]}" if many else ""
+        (logs / f"digest-{now:%Y%m%d-%H%M%S}{tag}.txt").write_text(f"{subject}\n\n{text}")
     except OSError as e:
         logging.warning("Could not save digest copy to logs/: %s", e.strerror)
 
     if a.dry_run:
         print(f"Subject: {subject}\n\n{text}")
+        return len(mails)
+    smtp_sender.send(acct.address, acct.password, acct.digest_to, subject, text, html)
+    store.record(mails, digest, subject, acct.address)
+    print(f"[{acct.address}] Digest sent to {acct.digest_to} ({len(mails)} emails). References saved to state/summarized.jsonl")
+    return len(mails)
+
+
+def run(a) -> int:
+    env = load_env()          # also loads .env into os.environ, so settings below can read it
+    accounts = accounts_mod.select_accounts(accounts_mod.load_accounts(os.environ), a.account)
+    many = len(accounts) > 1
+    cfg = load_config(a)
+    hours = a.hours or cfg["lookback_hours"]
+    model = env["LLM_MODEL"] or "claude-haiku-5-5"
+    secrets = load_secrets(ROOT / "secrets.yaml")
+
+    logging.info("Checking %s and LLM gateway access...", f"{len(accounts)} Gmail accounts" if many else "Gmail")
+    bad, llm_ok = preflight.run(accounts, env, model, cfg, with_smtp=(not a.dry_run) or a.check)
+    if a.check:
+        if bad or not llm_ok:
+            return 1
+        print("\nAll checks passed. Ready to run.")
         return 0
-    smtp_sender.send(env["GMAIL_ADDRESS"], env["GMAIL_APP_PASSWORD"],
-                     env["DIGEST_TO"] or env["GMAIL_ADDRESS"], subject, text, html)
-    store.record(mails, digest, subject)
-    print(f"Digest sent ({len(mails)} emails). References saved to state/summarized.jsonl")
-    return 0
+    if not llm_ok:
+        return 1
+    good = [x for x in accounts if x.address not in bad]
+    if not good:
+        return 1
+    if bad:
+        logging.warning("Skipping %d account(s) that failed the check: %s", len(bad), ", ".join(sorted(bad)))
+
+    unl = [n for n, (k, _, _) in SETTINGS.items() if n in UNLIMITABLE and cfg[k] is None]
+    if unl:
+        logging.info("No limit set for: %s (large mailboxes use more tokens and may exceed the model's context)", ", ".join(unl))
+
+    failed = set(bad)
+    for acct in good:    # one account failing must not stop the others
+        try:
+            process_account(acct, many, a, env, cfg, secrets, hours, model)
+        except AppError as e:
+            failed.add(acct.address)
+            print(f"\nERROR [{acct.address}]: {e}", file=sys.stderr)
+            if e.hint:
+                print(f"  -> {e.hint}", file=sys.stderr)
+            if a.verbose and e.__cause__:
+                logging.debug("cause", exc_info=e.__cause__)
+        except Exception as e:
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            failed.add(acct.address)
+            print(f"\nUNEXPECTED ERROR [{acct.address}]: {type(e).__name__}: {e}", file=sys.stderr)
+            print("  -> Re-run with -v for details", file=sys.stderr)
+            if a.verbose:
+                logging.exception("traceback")
+    if many:
+        print(f"\nAccounts: {len(accounts) - len(failed)} ok, {len(failed)} failed" + (f" ({', '.join(sorted(failed))})" if failed else ""))
+    return 1 if failed else 0
 
 
 def main() -> int:
@@ -165,6 +203,8 @@ def main() -> int:
     ap.add_argument("--hours", type=int, help="lookback window in hours (default: LOOKBACK_HOURS in .env, else 24)")
     ap.add_argument("--dry-run", action="store_true", help="print digest, don't send email")
     ap.add_argument("--check", action="store_true", help="only test Gmail (IMAP+SMTP) and LLM gateway access, then exit")
+    ap.add_argument("--account", metavar="EMAIL", help="only process this configured Gmail account (default: all)")
+    ap.add_argument("--no-dedup", action="store_true", help="include emails already summarized in earlier digests")
     ap.add_argument("--max-emails", type=int, help="cap emails processed")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging with tracebacks")
     a = ap.parse_args()

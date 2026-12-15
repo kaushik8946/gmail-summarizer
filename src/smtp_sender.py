@@ -54,6 +54,8 @@ def render(digest: dict, mails: list[Mail], cats: list[dict], issues: list[str] 
     sub = f"{when:%a %d %b %Y, %H:%M}"
     if meta.get("hours"):
         sub += f"  |  last {meta['hours']}h"
+    if meta.get("account"):
+        sub += f"  |  {meta['account']}"
     sub += f"  |  {total} emails"
     sub += f"  |  {len(actions)} need action" if actions else ""
     overview = str(digest.get("overview") or "").strip()

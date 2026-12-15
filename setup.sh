@@ -31,7 +31,7 @@ chmod +x summary cron-run.sh cron-ctl.sh 2>/dev/null || true
 cat <<EOF
 
 Setup done. Next:
-  1. Edit $DIR/.env          (Gmail address, App Password, LLM key; set LOOKBACK_HOURS to your cron interval)
+  1. Edit $DIR/.env          (Gmail address + App Password, extra accounts as *_2, *_3, LLM key; LOOKBACK_HOURS >= your cron interval)
   2. Optional: edit $DIR/secrets.yaml (protected attachments)
   3. $DIR/summary --check
   4. $DIR/summary --dry-run
